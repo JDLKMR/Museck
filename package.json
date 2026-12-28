@@ -1,7 +1,7 @@
 {
   "name": "museck",
-  "version": "1.0.1",
-  "description": "A Decky Loader plugin for Steam Deck",
+  "version": "1.0.2",
+  "description": "A Decky Loader plugin for playing music via Plex, Jellyfin, Emby, or Navidrome.",
   "type": "module",
   "scripts": {
     "build": "rollup -c",
@@ -9,7 +9,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/Nezreka/Museck.git"
+    "url": "https://github.com/JDLKMR/Museck.git"
   },
   "keywords": [
     "decky",

@@ -14,7 +14,7 @@ import {
   QuickAccessTab,
 } from "@decky/ui";
 import { callable, routerHook, toaster } from "@decky/api";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import {
   FaMusic,
   FaPlug,
@@ -681,16 +681,158 @@ function chipButtonStyle(active: boolean): React.CSSProperties {
 // Now Playing Component
 // =============================================================================
 
-/** Scrolls whichever ancestor of `from` is currently scrolled back to the top.
- *  Looking for the one with a non-zero scrollTop finds the element Steam
- *  actually scrolled without having to know the QAM's markup. */
-function scrollPanelToTop(from: Element | null) {
-  for (let el = from; el; el = el.parentElement) {
-    if (el.scrollTop > 0) {
-      el.scrollTop = 0;
-      return;
+/** Last playback status seen, so opening the panel needn't wait for the backend:
+ *  the Play button exists on the first frame and can be measured. */
+let lastStatus: PlaybackStatus | null = null;
+
+/** Gap between the Decky header and the album art. */
+const ART_GAP = 6;
+/** Room for the focus ring below the lowest control. */
+const RING_MARGIN = 4;
+/** Album art width, and the least it shrinks to on a cramped handheld panel. */
+const ART_SIZE = 168;
+const ART_MIN = 136;
+
+/** The element Steam scrolls the panel with: the nearest scrollable ancestor. */
+function findScroller(from: Element): HTMLElement | null {
+  const view = from.ownerDocument.defaultView;
+  for (let el = from.parentElement; el; el = el.parentElement) {
+    const overflow = view?.getComputedStyle(el).overflowY;
+    if ((overflow === "auto" || overflow === "scroll") && el.scrollHeight > el.clientHeight) {
+      return el;
     }
   }
+  return null;
+}
+
+/** Where the scrolling area becomes visible: below the Decky header, which
+ *  overlays the top of it. */
+function visibleTop(container: Element, box: DOMRect): number {
+  // Take the title nearest this panel. The document can hold other copies
+  // (Quick Tabs shortcuts), and those aren't the one on screen.
+  let title: Element | null = null;
+  for (let el = container.parentElement; el && !title; el = el.parentElement) {
+    title = el.querySelector(".museck-title");
+  }
+  const header = title?.parentElement?.getBoundingClientRect();
+  let top = header && header.bottom > box.top && header.bottom < box.top + box.height / 2
+    ? header.bottom
+    : box.top;
+
+  // Also look at what is actually drawn there, in case the header is built
+  // differently: anything covering the area that isn't the panel or around it.
+  const x = box.left + box.width / 2;
+  for (let y = box.top + 1; y < box.top + 120; y += 2) {
+    const hit = container.ownerDocument.elementFromPoint(x, y);
+    if (!hit || hit.contains(container) || container.contains(hit)) break;
+    top = Math.max(top, y + 1);
+  }
+  return top;
+}
+
+/**
+ * How much taller the header is than Museck's own title. Decky's plugin list
+ * wraps the title in a padded bar with a back button; Quick Tabs doesn't.
+ */
+function extraHeader(container: Element): number {
+  let title: Element | null = null;
+  for (let el = container.parentElement; el && !title; el = el.parentElement) {
+    title = el.querySelector(".museck-title");
+  }
+  const header = title?.parentElement;
+  const view = container.ownerDocument.defaultView;
+  if (!title || !header || !view) return 0;
+  const style = view.getComputedStyle(title);
+  const own = title.getBoundingClientRect().height
+    + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0);
+  return Math.max(0, header.getBoundingClientRect().height - own);
+}
+
+/** When the panel has to scroll to show the controls, takes whatever height is
+ *  missing out of the album art, so the art and Shuffle/Loop both fit. */
+function fitArt(container: Element, scroller: HTMLElement) {
+  const art = container.querySelector<HTMLElement>(".museck-art");
+  const lowest = container.querySelector(".museck-shuffle");
+  if (!art || !lowest) return;
+
+  const box = scroller.getBoundingClientRect();
+  const view = container.ownerDocument.defaultView;
+  const bottom = Math.min(box.bottom, view?.innerHeight ?? box.bottom);
+  const artBox = art.getBoundingClientRect();
+  const shrunkBy = ART_SIZE - artBox.width;
+  const fullBottom = lowest.getBoundingClientRect().bottom + shrunkBy + RING_MARGIN;
+
+  let shrink = 0;
+  if (fullBottom + scroller.scrollTop > bottom) {
+    // Height of art-through-Shuffle against the room under the header.
+    const overflow = fullBottom - artBox.top + ART_GAP - (bottom - visibleTop(container, box));
+    shrink = Math.max(overflow, extraHeader(container));
+  }
+  const size = `${Math.round(Math.max(ART_MIN, ART_SIZE - Math.max(0, shrink)))}px`;
+  if (art.style.maxWidth !== size) art.style.maxWidth = size;
+}
+
+/**
+ * Where the panel should sit while music plays: the top if everything down to
+ * Shuffle and Loop already fits there, otherwise with the album art just under
+ * the Decky header, which puts the "Now Playing" title just out of sight.
+ */
+function playScrollTop(container: Element, scroller: HTMLElement): number {
+  const art = container.querySelector(".museck-art");
+  const play = container.querySelector(".museck-play");
+  if (!art || !play) return 0;
+
+  const box = scroller.getBoundingClientRect();
+  const view = container.ownerDocument.defaultView;
+  const bottom = Math.min(box.bottom, view?.innerHeight ?? box.bottom);
+  const lowest = container.querySelector(".museck-shuffle") ?? play;
+  const lowestBottom = lowest.getBoundingClientRect().bottom + RING_MARGIN;
+
+  if (lowestBottom + scroller.scrollTop <= bottom) return 0;
+  const artAtTop = scroller.scrollTop + art.getBoundingClientRect().top
+    - visibleTop(container, box) - ART_GAP;
+  // On a screen too short for both, Play wins over the art.
+  const playInView = scroller.scrollTop + play.getBoundingClientRect().bottom + RING_MARGIN - bottom;
+  return Math.max(0, Math.round(Math.max(artAtTop, playInView)));
+}
+
+/** Scrolls every ancestor of `container` to its resting place: the panel's
+ *  scroller to Play (if wanted), anything else to the top. */
+function placePanel(container: Element, showPlay: boolean) {
+  const scroller = findScroller(container);
+  if (scroller) fitArt(container, scroller);
+  const target = scroller && showPlay ? playScrollTop(container, scroller) : 0;
+  for (let el = container.parentElement; el; el = el.parentElement) {
+    const wanted = el === scroller ? target : 0;
+    if (Math.abs(el.scrollTop - wanted) > 1) el.scrollTop = wanted;
+  }
+}
+
+/** Places the panel now, and again the moment anything scrolls it while it
+ *  settles. A scroll event arrives before that position is drawn. Lets go as
+ *  soon as the cursor moves in. */
+function holdPanel(marker: Element | null, showPlay: boolean): (() => void) | undefined {
+  const container = marker?.parentElement;
+  if (!container) return undefined;
+
+  const parents: Element[] = [];
+  for (let el = container.parentElement; el; el = el.parentElement) parents.push(el);
+  const place = () => placePanel(container, showPlay);
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const onFocusIn = (e: Event) => {
+    if (!(e.target as Element | null)?.closest?.(".museck-ctl")) stop();
+  };
+  const stop = () => {
+    timers.forEach(clearTimeout);
+    parents.forEach((el) => el.removeEventListener("scroll", place));
+    container.removeEventListener("focusin", onFocusIn);
+  };
+  place();
+  parents.forEach((el) => el.addEventListener("scroll", place));
+  container.addEventListener("focusin", onFocusIn);
+  timers.push(...[50, 150, 350, 550].map((ms) => setTimeout(place, ms)));
+  timers.push(setTimeout(stop, 600));
+  return stop;
 }
 
 /**
@@ -725,14 +867,15 @@ function NowPlaying() {
 
       // Steam has just scrolled to wherever it parked the cursor; the move to
       // Play that follows would then leave Play pinned to the top edge. Once
-      // Play really has focus, put the panel back at the top. Steam's own
-      // scroll can land a moment after the focus event, so repeat briefly.
+      // Play really has focus, put the panel where Play sits comfortably.
+      // Steam's own scroll can land a moment after the focus event, so repeat
+      // briefly.
       onPlayFocus = (ev: FocusEvent) => {
         if (!(ev.target as Element | null)?.closest?.(".museck-play")) return;
         container.removeEventListener("focusin", onPlayFocus!);
         onPlayFocus = null;
         for (const delay of [0, 120, 300]) {
-          timers.push(setTimeout(() => scrollPanelToTop(container), delay));
+          timers.push(setTimeout(() => placePanel(container, true), delay));
         }
       };
       container.addEventListener("focusin", onPlayFocus);
@@ -760,7 +903,7 @@ function NowPlaying() {
 }
 
 function NowPlayingPanel({ entryNonce }: { entryNonce: number }) {
-  const [status, setStatus] = useState<PlaybackStatus | null>(null);
+  const [status, setStatus] = useState<PlaybackStatus | null>(lastStatus);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [loading, setLoading] = useState(true);
   const [localVolume, setLocalVolume] = useState<number | null>(null);
@@ -792,6 +935,7 @@ function NowPlayingPanel({ entryNonce }: { entryNonce: number }) {
       try {
         const s = await getPlaybackStatus();
         setStatus(s);
+        lastStatus = s;
         // Hand the slider back to the backend value once the user has
         // stopped dragging, so an in-progress drag isn't yanked back.
         if (s && Date.now() - lastVolumeInteractionRef.current > 2000) {
@@ -864,6 +1008,17 @@ function NowPlayingPanel({ entryNonce }: { entryNonce: number }) {
     }, 200);
   };
 
+  // Steam's own scroll for a highlighted transport button stops a little short,
+  // clipping Shuffle and Loop, so hold the panel at its resting place instead.
+  const markerRef = useRef<HTMLDivElement | null>(null);
+  const releaseRef = useRef<(() => void) | undefined>(undefined);
+  const releasePanel = () => releaseRef.current?.();
+  const settlePanel = () => {
+    releasePanel();
+    releaseRef.current = holdPanel(markerRef.current, true);
+  };
+  useEffect(() => releasePanel, []);
+
   const focusPlayNow = pendingPlayFocusRef.current && !!status;
   useEffect(() => {
     if (status) pendingPlayFocusRef.current = false;
@@ -885,6 +1040,7 @@ function NowPlayingPanel({ entryNonce }: { entryNonce: number }) {
 
   return (
     <>
+      <div ref={markerRef} style={{ display: "none" }} />
       <PanelSection title="Now Playing">
         {track ? (
           <>
@@ -894,11 +1050,12 @@ function NowPlayingPanel({ entryNonce }: { entryNonce: number }) {
                 width: "100%", display: "flex", flexDirection: "column",
                 alignItems: "center", padding: "4px 0 2px",
               }}>
-                <div style={{ width: "100%", maxWidth: "168px", aspectRatio: "1 / 1" }}>
+                <div className="museck-art" style={{ width: "100%", maxWidth: `${ART_SIZE}px`, aspectRatio: "1 / 1" }}>
                   <Art
                     src={track.thumb || track.parentThumb}
                     size="100%"
-                    radius={theme.radiusLg}
+                    // Matches Plexamp: a radius of about 2% of the cover.
+                    radius="4px"
                     iconSize={44}
                     elevated
                   />
@@ -961,6 +1118,8 @@ function NowPlayingPanel({ entryNonce }: { entryNonce: number }) {
                   className="museck-ctl"
                   focusable={true}
                   onClick={handlePrevious}
+                  onGamepadFocus={settlePanel}
+                  onGamepadBlur={releasePanel}
                   onOKActionDescription="Previous"
                   style={{
                     ...circleButtonStyle(48, theme.surfaceContainerHigh, theme.onSurface),
@@ -977,6 +1136,8 @@ function NowPlayingPanel({ entryNonce }: { entryNonce: number }) {
                   // every @decky/ui version's typings, hence the cast.
                   {...(focusPlayNow ? ({ autoFocus: true } as any) : {})}
                   onClick={handlePlayPause}
+                  onGamepadFocus={settlePanel}
+                  onGamepadBlur={releasePanel}
                   onOKActionDescription={isPlaying ? "Pause" : "Play"}
                   style={{
                     ...circleButtonStyle(64, `linear-gradient(135deg, ${theme.primary} 0%, #19b84d 100%)`, theme.onPrimary),
@@ -989,6 +1150,8 @@ function NowPlayingPanel({ entryNonce }: { entryNonce: number }) {
                   className="museck-ctl"
                   focusable={true}
                   onClick={handleNext}
+                  onGamepadFocus={settlePanel}
+                  onGamepadBlur={releasePanel}
                   onOKActionDescription="Next"
                   style={{
                     ...circleButtonStyle(48, theme.surfaceContainerHigh, theme.onSurface),
@@ -1007,7 +1170,7 @@ function NowPlayingPanel({ entryNonce }: { entryNonce: number }) {
                 flow-children="horizontal"
               >
                 <DialogButton
-                  className="museck-chip"
+                  className="museck-chip museck-shuffle"
                   focusable={true}
                   onClick={handleShuffle}
                   onOKActionDescription={shuffleOn ? "Turn shuffle off" : "Turn shuffle on"}
@@ -2361,9 +2524,15 @@ function Settings() {
 
 function Content() {
   const [view, setView] = useState<"player" | "settings">("player");
+  const topRef = useRef<HTMLDivElement>(null);
+
+  // Position the panel before it's painted, without focusing anything: where
+  // Play is in view while music plays, otherwise at the top.
+  useLayoutEffect(() => holdPanel(topRef.current, !!lastStatus?.is_playing), []);
 
   return (
     <>
+      <div ref={topRef} style={{ display: "none" }} />
       <GlobalStyles />
       <PanelSection>
         <PanelSectionRow>
@@ -2398,6 +2567,7 @@ async function startTrackWatcher() {
   const checkTrack = async () => {
     try {
       const status = await getPlaybackStatus();
+      lastStatus = status;
       const track = status.current_track;
 
       // Playback errors always surface, independent of the track-change
