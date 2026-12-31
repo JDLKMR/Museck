@@ -412,7 +412,7 @@ class PlexService(MusicService):
         return []
 
     def get_stream_url(self, track_key: str) -> str:
-        return f"{self.server_url}{track_key}?X-Plex-Token={self.token}"
+        return f"{self.server_url}{track_key}?X-Plex-Token={self.token}&download=1"
 
     def get_image_url(self, thumb_path: str, width: int = THUMB_SIZE, height: int = THUMB_SIZE) -> str:
         if not thumb_path:

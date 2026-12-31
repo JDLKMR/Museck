@@ -1,6 +1,6 @@
 {
   "name": "museck",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "A Decky Loader plugin for playing music via Plex, Jellyfin, Emby, or Navidrome.",
   "type": "module",
   "scripts": {
