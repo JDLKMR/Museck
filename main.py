@@ -412,7 +412,22 @@ class PlexService(MusicService):
         return []
 
     def get_stream_url(self, track_key: str) -> str:
-        return f"{self.server_url}{track_key}?X-Plex-Token={self.token}&download=1"
+        # ffplay can't send Plex headers, so the player identifies itself in
+        # the query. Without a direct-play profile Plex can answer 500 for FLAC.
+        params = {
+            "X-Plex-Client-Identifier": self.client_id or "museck",
+            "X-Plex-Product": "Museck",
+            "X-Plex-Platform": "Linux",
+            "X-Plex-Device-Name": "Museck",
+            "X-Plex-Client-Profile-Extra": (
+                "add-direct-play-profile(type=musicProfile&protocol=http"
+                "&container=flac,mp3,mp4,ogg,wav"
+                "&audioCodec=flac,mp3,aac,alac,vorbis,opus,pcm)"
+            ),
+            # Last, so a truncated on-screen error doesn't show it
+            "X-Plex-Token": self.token,
+        }
+        return f"{self.server_url}{track_key}?{urllib.parse.urlencode(params)}"
 
     def get_image_url(self, thumb_path: str, width: int = THUMB_SIZE, height: int = THUMB_SIZE) -> str:
         if not thumb_path:
@@ -1570,6 +1585,8 @@ class Plugin:
         if self._consecutive_failures >= 3:
             self._consecutive_failures = 0
             detail = log_tail.splitlines()[-1].strip() if log_tail else ""
+            # Drop the stream URL so the reason fits on screen
+            detail = re.sub(r"https?://\S+:\s+", "", detail)
             self.playback_state["last_error"] = (
                 f"Playback failed: {detail[:160]}" if detail
                 else "Playback failed: the player exited immediately."
